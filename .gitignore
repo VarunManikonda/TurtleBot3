@@ -1,0 +1,20 @@
+# ---- colcon build artefacts ----
+build/
+install/
+log/
+
+# ---- upstream sources (cloned by scripts/setup_workspace.sh) ----
+# These are separate git repos from ROBOTIS-GIT; do not vendor them here.
+src/DynamixelSDK/
+src/turtlebot3/
+src/turtlebot3_msgs/
+src/turtlebot3_simulations/
+
+# ---- editor / OS noise ----
+*.swp
+*~
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+.DS_Store
