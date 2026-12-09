@@ -17,8 +17,8 @@ sudo apt install -y \
   python3-colcon-common-extensions \
   python3-rosdep \
   python3-vcstool \
-  git \
-  "ros-$ROS_DISTRO-gazebo-"* 2>/dev/null || true
+  build-essential \
+  git
 
 sudo apt install -y \
   "ros-$ROS_DISTRO-navigation2" \
