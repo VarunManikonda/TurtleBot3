@@ -13,6 +13,12 @@ saved map with **Nav2**.
 | Navigation | Nav2 (AMCL localisation + NavFn/DWB) |
 | Robot model | `burger` (also `waffle`, `waffle_pi`) |
 
+**Verified working.** The whole pipeline was run end to end on this setup on
+2026-12-09: SLAM built the map, `map_saver_cli` wrote it, Nav2 loaded it, AMCL
+localised, and the robot drove itself to two different goals (finishing 0.07 m
+and 0.17 m away, both `SUCCEEDED`). You can reproduce that check in one command
+with `./scripts/test_pipeline.sh`.
+
 ---
 
 ## 1. Directory layout
@@ -30,11 +36,16 @@ turtlebot3_ws/
 │   ├── env.sh                 ← sourced by the others (ROS_DISTRO, TURTLEBOT3_MODEL, …)
 │   ├── setup_workspace.sh     ← install every dependency + clone + build  (run once)
 │   ├── 1_bringup_sim.sh       ← start Gazebo with the robot
-│   ├── 2_slam.sh              ← start SLAM + RViz
+│   ├── 2_slam.sh              ← start SLAM (+ RViz)
 │   ├── 3_teleop.sh            ← drive by keyboard to build the map
 │   ├── 4_save_map.sh          ← write the map into maps/
-│   ├── 5_navigate.sh          ← Nav2 on the saved map
-│   └── 6_send_goal.sh         ← send a goal from the CLI instead of RViz
+│   ├── 5_navigate.sh          ← Nav2 on the saved map  (--auto-pose available)
+│   ├── 6_send_goal.sh         ← send a goal from the CLI instead of RViz
+│   │
+│   ├── explore.py             ← wall-follower: maps the arena without driving
+│   ├── set_initial_pose.py    ← scripted "2D Pose Estimate"
+│   ├── nav_goal_test.py       ← localise, send one goal, report the outcome
+│   └── test_pipeline.sh       ← ★ runs all of the above headless, prints PASS/FAIL
 │
 ├── src/                       ← upstream sources, NOT committed (see §2)
 │   ├── DynamixelSDK/                      servo SDK (needed by turtlebot3_node)
@@ -133,7 +144,7 @@ sudo apt install -y \
 
 ```bash
 cd ~
-git clone <this-repo-url> turtlebot3_ws
+git clone https://github.com/VarunManikonda/TurtleBot3.git turtlebot3_ws
 cd turtlebot3_ws
 ```
 
@@ -180,6 +191,27 @@ source ~/.bashrc
 > ```bash
 > cd ~/turtlebot3_ws && ./scripts/setup_workspace.sh
 > ```
+
+---
+
+### 2.8 Verify everything in one command
+
+Before working through the pipeline by hand, confirm the whole stack actually
+works on your machine:
+
+```bash
+cd ~/turtlebot3_ws
+./scripts/test_pipeline.sh
+```
+
+It runs the real stack headless — Gazebo, Cartographer, `map_saver_cli`, Nav2,
+AMCL — explores for about three minutes, then sends a genuine `NavigateToPose`
+goal and prints **PASS** only if the robot actually arrived. Takes roughly eight
+minutes and needs no display and no driving. Your `maps/` is left untouched
+unless you pass `--save-map`.
+
+Logs from a failed run are kept in the scratch directory it names, so
+`nav2.log` and `slam.log` are there to read.
 
 ---
 
@@ -239,6 +271,17 @@ Slow and steady gives a far cleaner map than fast sweeps.
 
 > script: `./scripts/3_teleop.sh`
 
+**Or let it drive itself.** `explore.py` is a wall-follower that covers the
+arena without anyone at the keyboard — useful when you just want a map:
+
+```bash
+python3 ~/turtlebot3_ws/scripts/explore.py 170     # seconds
+```
+
+That is how `maps/map.pgm` in this repo was built: 170 seconds of wall
+following gave a closed outer wall, all four inner cylinders, and 39% unknown
+cells (the unreachable area outside the arena).
+
 #### Step 4 · Save the map  — *terminal 4*
 
 ```bash
@@ -266,7 +309,35 @@ ros2 launch turtlebot3_navigation2 navigation2.launch.py \
 `map:=` must be an **absolute path**. Omit it and Nav2 loads the stock map
 shipped inside `turtlebot3_navigation2/map/`, which will not match your world.
 
-> script: `./scripts/5_navigate.sh` · `./scripts/5_navigate.sh ~/turtlebot3_ws/maps/my_house.yaml`
+> script: `./scripts/5_navigate.sh` · `./scripts/5_navigate.sh --auto-pose`
+
+> ### ⚠ Set the initial pose promptly — there is a time limit
+>
+> This is the single most confusing failure in the whole pipeline, and it is
+> worth understanding before it bites you.
+>
+> `global_costmap` will not activate until the `map` → `base_link` transform
+> exists. AMCL only publishes that transform **after** it receives an initial
+> pose. If none arrives in time, the costmap gives up:
+>
+> ```
+> Failed to activate global_costmap because transform from base_link to map
+>   did not become available before timeout
+> Failed to bring up all requested nodes. Aborting bringup.
+> ```
+>
+> `lifecycle_manager_navigation` then stops, leaving `bt_navigator` and
+> `planner_server` stuck in `inactive`. Every goal you send afterwards is
+> refused with `Action server is inactive. Rejecting the goal.` — **and setting
+> the pose at that point does not help.** AMCL localises happily, which makes it
+> look like everything is fine, but navigation stays dead.
+>
+> **Prevention:** click `2D Pose Estimate` promptly after Nav2 starts, or use
+> `./scripts/5_navigate.sh --auto-pose`, which sets it for you.
+>
+> **Recovery once it has happened:** restart Nav2. Nothing else fixes it. Check
+> with `ros2 lifecycle get /bt_navigator` — `active [3]` is healthy,
+> `inactive [2]` means you hit this.
 
 #### Step 6 · Localise, then send goals  — *in RViz*
 
@@ -285,6 +356,34 @@ orientation: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}}}}" --feedback
 ```
 
 > script: `./scripts/6_send_goal.sh 1.6 -0.5`
+
+**The goal has to be inside the map**, or the planner rejects it:
+
+```
+GridBased plugin failed to plan from (2.35, 0.62) to (-1.80, -0.50):
+  "Goal Coordinates of(-1.800000, -0.500000) was outside bounds"
+```
+
+The map frame's origin is **wherever the robot stood when SLAM started**, not
+the Gazebo world origin, so coordinates that look reasonable in Gazebo can sit
+outside it. Check the bounds your map actually covers:
+
+```bash
+python3 - <<'EOF'
+import yaml
+m = yaml.safe_load(open('maps/map.yaml'))
+ox, oy, _ = m['origin']; r = m['resolution']
+h = open('maps/map.pgm','rb').read()[:40].split()
+w, hh = int(h[1]), int(h[2])
+print(f'x: {ox:.2f} .. {ox+w*r:.2f}   y: {oy:.2f} .. {oy+hh*r:.2f}')
+EOF
+```
+
+Or let `nav_goal_test.py` localise and navigate for you:
+
+```bash
+python3 scripts/nav_goal_test.py 1.8 0.45
+```
 
 With Python (`nav2_simple_commander`):
 
@@ -340,7 +439,20 @@ ros2 run nav2_map_server map_saver_cli -f map
 export TURTLEBOT3_MODEL=burger
 ros2 launch turtlebot3_navigation2 navigation2.launch.py \
   use_sim_time:=True map:=$HOME/turtlebot3_ws/maps/map.yaml
-# then in RViz: 2D Pose Estimate, then Nav2 Goal
+# then in RViz, PROMPTLY: 2D Pose Estimate, then Nav2 Goal
+#   (slow on the pose estimate and Nav2 aborts bringup -- see step 5)
+```
+
+Hands-off equivalent, no RViz clicking:
+
+```bash
+./scripts/1_bringup_sim.sh                 # terminal 1
+./scripts/2_slam.sh                        # terminal 2
+python3 scripts/explore.py 170             # terminal 3 -- drives itself
+./scripts/4_save_map.sh                    # terminal 4
+# Ctrl+C terminals 2 and 3
+./scripts/5_navigate.sh --auto-pose        # terminal 2
+python3 scripts/nav_goal_test.py 1.8 0.45  # terminal 3
 ```
 
 ### Rebuild after editing a package
@@ -376,17 +488,40 @@ ros2 param get /controller_server FollowPath.max_vel_x
 
 ## 5. Troubleshooting
 
+Every entry below is a failure actually hit while testing this workspace, not a
+guess.
+
 | Symptom | Cause / fix |
 |---|---|
 | `KeyError: 'TURTLEBOT3_MODEL'` | `export TURTLEBOT3_MODEL=burger` in that terminal |
 | Map stays blank in RViz | `use_sim_time:=True` was omitted from the SLAM launch |
 | Gazebo opens empty, no robot | `GZ_SIM_RESOURCE_PATH` not set — source `install/setup.bash`, not just `/opt/ros/jazzy` |
 | `map_saver_cli` times out | SLAM is not running, or `/map` not yet published — wait, then retry |
-| Robot never moves after a Nav2 Goal | `2D Pose Estimate` was never set, so AMCL is unlocalised |
+| **`Action server is inactive. Rejecting the goal.`** | The big one. The initial pose arrived too late and Nav2 aborted bringup. **Restart Nav2** — setting the pose now will not help. See the warning in step 5. |
+| `ros2 topic echo /map` prints nothing | `/map` uses `TRANSIENT_LOCAL` durability; a default subscriber is QoS-incompatible and silently receives nothing. Use `--qos-durability transient_local --qos-reliability reliable`. SLAM is probably fine. |
+| `"Goal Coordinates of(x, y) was outside bounds"` | The goal is outside the saved map. The map frame starts where SLAM started, not at the Gazebo origin. See step 6. |
+| `ros2 node list` shows nodes that are dead | Stale daemon cache. `ros2 daemon stop && ros2 daemon start`. |
+| Robot never moves after a Nav2 Goal | `2D Pose Estimate` was never set, so AMCL is unlocalised. Check `ros2 lifecycle get /bt_navigator` — if it says `inactive [2]`, you hit the bringup-abort above instead. |
 | Robot spins or drifts off the path | laser does not match the map; re-set the pose estimate, or remap |
+| `/cmd_vel` publishes do nothing | On Jazzy `/cmd_vel` is **`geometry_msgs/msg/TwistStamped`**, not `Twist`. Check with `ros2 topic info /cmd_vel`. The bundled teleop already handles this. |
+| Cartographer warns `"imu_link" ... does not exist` | Harmless on the burger model; mapping still works. |
 | Nav2 lifecycle nodes stay `unconfigured` | stale nodes from an earlier run: `pkill -f nav2_` and relaunch |
+| Both SLAM and Nav2 running at once | Both publish `/map` and the `map`→`odom` transform and will fight. Stop SLAM before starting Nav2. |
 | Other machines' robots appear | set the same `ROS_DOMAIN_ID` everywhere, or pick an unused one |
 | `package not found` after a build | `source ~/turtlebot3_ws/install/setup.bash` in the new terminal |
+| `ModuleNotFoundError: No module named 'rclpy'` | Running `python3 -I` (isolated mode) strips `PYTHONPATH`. Drop `-I`, and source the workspace. |
+
+### Checking the health of a running stack
+
+```bash
+ros2 lifecycle get /bt_navigator      # want: active [3]
+ros2 lifecycle get /planner_server    # want: active [3]
+ros2 lifecycle get /amcl              # want: active [3]
+ros2 topic echo /amcl_pose --once --qos-durability transient_local
+```
+
+If `bt_navigator` is `inactive [2]` while `amcl` is `active [3]`, that is the
+bringup-abort described in step 5. Restart Nav2.
 
 ---
 
